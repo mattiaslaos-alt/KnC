@@ -1,0 +1,690 @@
+import csv
+import time
+import threading
+from datetime import datetime
+import tkinter as tk
+from tkinter import filedialog, messagebox
+from Phidget22.Devices.Encoder import Encoder
+from Phidget22.Devices.VoltageRatioInput import VoltageRatioInput
+from Phidget22.Devices.BLDCMotor import BLDCMotor
+from Phidget22.Devices.MotorPositionController import MotorPositionController
+from Phidget22.PhidgetException import PhidgetException
+
+# ====== SETTINGS ======
+ENCODER_BOARDS = [
+    {
+        "serial": 715237,
+        "channels": [
+            {"channel": 0, "name": "toe_eesmine"},
+            {"channel": 1, "name": "camber_ulemine"},
+            {"channel": 2, "name": "toe_tagumine"},
+            {"channel": 3, "name": "camber_alumine"}
+        ]
+    },
+    {
+        "serial": 656764,
+        "channels": [
+            {"channel": 3, "name": "korgus"},
+            {"channel": 2, "name": "longitudinal_contact_patch"}
+        ]
+    }
+]
+ENCODER_RESOLUTION = 0.01  # mm/pulse
+
+FZ_MOTOR_SERIAL = 766987
+FZ_MOTOR_CHANNEL = 0
+FZ_MOTOR_HUB_PORT = 0
+
+LONGITUDINAL_MOTOR_SERIAL = 766987
+LONGITUDINAL_MOTOR_CHANNEL = 0
+LONGITUDINAL_MOTOR_HUB_PORT = 2
+
+WEIGHT_SENSOR_SERIAL = 716280
+WEIGHT_SENSOR_CHANNEL = 2
+WEIGHT_SENSOR_GAIN = -294460
+WEIGHT_SENSOR_OFFSET = 0
+WEIGHT_SENSOR_OFFSET_DYNAMIC = WEIGHT_SENSOR_OFFSET
+
+STRAIN_SENSOR_SERIAL = 716280
+STRAIN_SENSOR_CHANNEL = 3
+STRAIN_SENSOR_GAIN = 245190
+STRAIN_SENSOR_OFFSET = -0.000010034
+STRAIN_SENSOR_OFFSET_DYNAMIC = STRAIN_SENSOR_OFFSET
+
+# DamperForce sensor settings
+DAMPER_FORCE_SENSOR_SERIAL = 716280
+DAMPER_FORCE_SENSOR_CHANNEL = 0
+DAMPER_FORCE_SENSOR_GAIN = 203720  # 2.0372E+005
+DAMPER_FORCE_SENSOR_OFFSET = 0.000022419  # 2.2419E-005
+DAMPER_FORCE_SENSOR_OFFSET_DYNAMIC = DAMPER_FORCE_SENSOR_OFFSET
+
+GRAVITY = 9.81  # m/s²
+LOGGING_INTERVAL = 1  # seconds between logs (default, will be overridden by GUI)
+
+# Motor speed scaling
+FZ_SPEED_FRACTION = 0.35
+FZ_SPEED_FRACTION_HIGH = 1
+
+# ====== LONGITUDINAL MOTOR SETTINGS ======
+LARGE_DISTANCE_COUNTS = 1000000  # Very large distance to ensure continuous motion
+
+# ====== GLOBAL STATE ======
+abort_flag = threading.Event()
+fz_motor = None
+longitudinal_motor = None
+fz_encoder = None
+longitudinal_encoder = None
+initial_weight_kg = None
+initial_strain_kg = None
+
+# Track current commanded velocities locally
+fz_target_velocity = 0.0
+
+# Tare offsets for all sensors and encoders
+weight_tare_offset = 0.0
+strain_tare_offset = 0.0
+damper_force_tare_offset = 0.0
+encoder_tare_offsets = {}  # Will store {encoder_name: offset_in_counts}
+
+# ====== KEY STATE ======
+key_states = {
+    'Up': False, 'Down': False, 'Left': False, 'Right': False,
+    'Shift_L': False, 'Shift_R': False
+}
+
+# ====== FUNCTIONS ======
+def init_encoders():
+    encoders = []
+    critical_encoders = ["korgus", "longitudinal_contact_patch"]
+    for board in ENCODER_BOARDS:
+        serial = board["serial"]
+        hub_port = board.get("hub_port", None)
+        for ch_info in board["channels"]:
+            enc = Encoder()
+            enc.setDeviceSerialNumber(serial)
+            enc.setChannel(ch_info["channel"])
+            if hub_port is not None:
+                enc.setHubPort(hub_port)
+            for attempt in range(3):
+                try:
+                    enc.openWaitForAttachment(5000)
+                    encoders.append({"encoder": enc, "serial": serial, "channel": ch_info["channel"], "name": ch_info["name"]})
+                    # Initialize tare offset for this encoder
+                    encoder_tare_offsets[ch_info["name"]] = 0.0
+                    print(f"Encoder {ch_info['name']} ({serial}-{ch_info['channel']}) connected.")
+                    break
+                except PhidgetException as e:
+                    print(f"Attempt {attempt + 1}: Failed to connect encoder {ch_info['name']} ({serial}-{ch_info['channel']}): {e}")
+                    if attempt == 2 and ch_info["name"] in critical_encoders:
+                        try:
+                            enc.close()
+                        except:
+                            pass
+                        raise Exception(f"Critical encoder {ch_info['name']} failed to connect: {e}")
+                    elif attempt == 2:
+                        print(f"Skipping non-critical encoder {ch_info['name']}.")
+                        try:
+                            enc.close()
+                        except:
+                            pass
+                        continue
+    connected_names = [enc["name"] for enc in encoders]
+    for name in critical_encoders:
+        if name not in connected_names:
+            raise Exception(f"Critical encoder {name} not connected.")
+    return encoders
+
+def init_bldc_motor(serial, channel, hub_port=None):
+    """Initialize a Brushless DC Motor Controller (DCC1100) in velocity mode."""
+    motor = BLDCMotor()
+    motor.setDeviceSerialNumber(serial)
+    motor.setChannel(channel)
+    if hub_port is not None:
+        motor.setHubPort(hub_port)
+
+    for attempt in range(3):
+        try:
+            motor.openWaitForAttachment(5000)
+
+            # Optional but recommended:
+            try:
+                motor.setAcceleration(motor.getMaxAcceleration())  # smoothest motion
+            except:
+                pass
+
+            # Start stopped
+            motor.setTargetVelocity(0.0)
+
+            print(f"BLDCMotor (serial={serial}, channel={channel}, hub_port={hub_port}) connected.")
+            break
+        except PhidgetException as e:
+            print(f"Attempt {attempt + 1}: Failed to connect BLDCMotor: {e}")
+            if attempt == 2:
+                raise
+            time.sleep(0.1)
+
+    return motor
+
+def init_motor_position_controller(serial, channel, hub_port=None):
+    """Initialize a MotorPositionController with the working configuration."""
+    controller = MotorPositionController()
+    controller.setDeviceSerialNumber(serial)
+    controller.setChannel(channel)
+    if hub_port is not None:
+        controller.setHubPort(hub_port)
+
+    for attempt in range(3):
+        try:
+            controller.openWaitForAttachment(5000)
+            
+            # Use the exact configuration from the working example
+            # PID tuning
+            controller.setKp(10000.0)
+            controller.setKi(0.0)
+            controller.setKd(0.0)
+            controller.setDeadBand(50)
+            
+            # Motion limits
+            controller.setVelocityLimit(40.0)
+            controller.setAcceleration(controller.getMaxAcceleration())
+            print(controller.getVelocityLimit())
+            print(controller.getMaxAcceleration())
+            
+            # Engage
+            controller.setEngaged(True)
+            
+            print(f"Longitudinal MotorPositionController (serial={serial}, channel={channel}, hub_port={hub_port}) connected and configured.")
+            break
+        except PhidgetException as e:
+            print(f"Attempt {attempt + 1}: Failed to connect MotorPositionController: {e}")
+            if attempt == 2:
+                raise
+            time.sleep(0.1)
+
+    return controller
+
+def init_weight_sensor():
+    sensor = VoltageRatioInput()
+    sensor.setDeviceSerialNumber(WEIGHT_SENSOR_SERIAL)
+    sensor.setChannel(WEIGHT_SENSOR_CHANNEL)
+    sensor.openWaitForAttachment(5000)
+    sensor.setDataInterval(1)
+    print(f"Weight sensor connected.")
+    return sensor
+
+def init_strain_sensor():
+    sensor = VoltageRatioInput()
+    sensor.setDeviceSerialNumber(STRAIN_SENSOR_SERIAL)
+    sensor.setChannel(STRAIN_SENSOR_CHANNEL)
+    sensor.openWaitForAttachment(5000)
+    sensor.setDataInterval(1)
+    print(f"Strain sensor connected.")
+    return sensor
+
+def init_damper_force_sensor():
+    sensor = VoltageRatioInput()
+    sensor.setDeviceSerialNumber(DAMPER_FORCE_SENSOR_SERIAL)
+    sensor.setChannel(DAMPER_FORCE_SENSOR_CHANNEL)
+    sensor.openWaitForAttachment(5000)
+    sensor.setDataInterval(1)
+    print(f"Damper force sensor connected.")
+    return sensor
+
+def get_weight_kg(sensor):
+    try:
+        voltage_ratio = sensor.getVoltageRatio()
+        # Apply gain and static offset, then subtract tare offset
+        raw_value = (voltage_ratio * WEIGHT_SENSOR_GAIN) + WEIGHT_SENSOR_OFFSET
+        return raw_value - weight_tare_offset
+    except PhidgetException as e:
+        print(f"Error reading weight sensor: {e}")
+        return None
+
+def get_strain_kg(sensor):
+    try:
+        voltage_ratio = sensor.getVoltageRatio()
+        # Apply gain and static offset, then subtract tare offset
+        raw_value = (voltage_ratio * STRAIN_SENSOR_GAIN) + STRAIN_SENSOR_OFFSET
+        return raw_value - strain_tare_offset
+    except PhidgetException as e:
+        print(f"Error reading strain sensor: {e}")
+        return None
+
+def get_damper_force_kg(sensor):
+    try:
+        voltage_ratio = sensor.getVoltageRatio()
+        # Apply gain and static offset, then subtract tare offset
+        raw_value = (voltage_ratio * DAMPER_FORCE_SENSOR_GAIN) + DAMPER_FORCE_SENSOR_OFFSET
+        return raw_value - damper_force_tare_offset
+    except PhidgetException as e:
+        print(f"Error reading damper force sensor: {e}")
+        return None
+
+def tare_sensors(weight_sensor, strain_sensor, damper_force_sensor, encoders):
+    """Tare all sensors and encoders - set current readings as new zero points"""
+    global weight_tare_offset, strain_tare_offset, damper_force_tare_offset
+    
+    try:
+        print("Starting tare process...")
+        
+        # Tare weight sensor
+        weight_readings = []
+        for _ in range(10):
+            voltage_ratio = weight_sensor.getVoltageRatio()
+            raw_value = (voltage_ratio * WEIGHT_SENSOR_GAIN) + WEIGHT_SENSOR_OFFSET
+            weight_readings.append(raw_value)
+            time.sleep(0.05)
+        weight_tare_offset = sum(weight_readings) / len(weight_readings)
+        print(f"Weight sensor tared: offset = {weight_tare_offset:.6f} kg")
+        
+        # Tare strain sensor
+        strain_readings = []
+        for _ in range(10):
+            voltage_ratio = strain_sensor.getVoltageRatio()
+            raw_value = (voltage_ratio * STRAIN_SENSOR_GAIN) + STRAIN_SENSOR_OFFSET
+            strain_readings.append(raw_value)
+            time.sleep(0.05)
+        strain_tare_offset = sum(strain_readings) / len(strain_readings)
+        print(f"Strain sensor tared: offset = {strain_tare_offset:.6f} kg")
+        
+        # Tare damper force sensor
+        damper_force_readings = []
+        for _ in range(10):
+            voltage_ratio = damper_force_sensor.getVoltageRatio()
+            raw_value = (voltage_ratio * DAMPER_FORCE_SENSOR_GAIN) + DAMPER_FORCE_SENSOR_OFFSET
+            damper_force_readings.append(raw_value)
+            time.sleep(0.05)
+        damper_force_tare_offset = sum(damper_force_readings) / len(damper_force_readings)
+        print(f"Damper force sensor tared: offset = {damper_force_tare_offset:.6f} kg")
+        
+        # Tare all encoders
+        for enc_info in encoders:
+            encoder_readings = []
+            for _ in range(10):
+                try:
+                    counts = enc_info["encoder"].getPosition()
+                    encoder_readings.append(counts)
+                    time.sleep(0.05)
+                except PhidgetException as e:
+                    print(f"Error reading encoder {enc_info['name']}: {e}")
+                    continue
+            
+            if encoder_readings:
+                encoder_tare_offsets[enc_info["name"]] = sum(encoder_readings) / len(encoder_readings)
+                length_mm = encoder_tare_offsets[enc_info["name"]] * ENCODER_RESOLUTION
+                print(f"Encoder {enc_info['name']} tared: offset = {encoder_tare_offsets[enc_info['name']]:.0f} counts ({length_mm:.3f} mm)")
+        
+        print("All sensors and encoders tared successfully.")
+        messagebox.showinfo("Tare", "All sensors and encoders tared. Current readings set as zero.")
+        
+    except PhidgetException as e:
+        print(f"Tare error: {e}")
+        messagebox.showerror("Error", f"Tare error: {e}")
+
+def get_encoder_length(encoder_info):
+    """Get encoder length in mm relative to tare zero point"""
+    try:
+        counts = encoder_info["encoder"].getPosition()
+        # Subtract the tare offset to get relative position
+        relative_counts = counts - encoder_tare_offsets[encoder_info["name"]]
+        return relative_counts * ENCODER_RESOLUTION
+    except PhidgetException as e:
+        print(f"Error reading encoder {encoder_info['name']}: {e}")
+        return None
+
+def move_motor_velocity(controller, speed_fraction, is_fz=True):
+    """
+    Set motor velocity using a -1.0..1.0 fraction of full speed.
+    speed_fraction should be between -1.0 and 1.0 (clamped).
+    """
+    global fz_target_velocity
+    # clamp
+    if speed_fraction is None:
+        speed_fraction = 0.0
+    if speed_fraction > 1.0:
+        speed_fraction = 1.0
+    if speed_fraction < -1.0:
+        speed_fraction = -1.0
+    try:
+        controller.setTargetVelocity(speed_fraction)
+    except PhidgetException as e:
+        print(f"Error setting velocity: {e}")
+    # Update local trackers for logging
+    if is_fz:
+        fz_target_velocity = speed_fraction
+
+def update_fz_velocity():
+    """Checks key_states for Up, Down, and Shift and sets Fz motor velocity."""
+    if abort_flag.is_set() or fz_motor is None:
+        return
+
+    is_shift_pressed = key_states['Shift_L'] or key_states['Shift_R']
+    speed = FZ_SPEED_FRACTION_HIGH if is_shift_pressed else FZ_SPEED_FRACTION
+
+    if key_states['Up'] and not key_states['Down']:
+        move_motor_velocity(fz_motor, -speed, is_fz=True)
+    elif key_states['Down'] and not key_states['Up']:
+        move_motor_velocity(fz_motor, +speed, is_fz=True)
+    else:
+        # Stop if both or neither are pressed
+        move_motor_velocity(fz_motor, 0.0, is_fz=True)
+
+def start_longitudinal_motion(direction):
+    """Start longitudinal motor motion in the specified direction with a single target position"""
+    if longitudinal_motor is None:
+        return
+        
+    try:
+        # Get current position
+        current_position = longitudinal_motor.getPosition()
+        
+        # Calculate target position far away in the desired direction
+        target_position = current_position + (direction * LARGE_DISTANCE_COUNTS)
+        
+        # Set the target position (single command, no continuous updates)
+        longitudinal_motor.setTargetPosition(target_position)
+        
+        print(f"Longitudinal motor started: direction={direction}, current={current_position}, target={target_position}")
+        
+    except PhidgetException as e:
+        print(f"Error starting longitudinal motor: {e}")
+
+def stop_longitudinal_motion():
+    """Stop longitudinal motor by setting target to current position"""
+    if longitudinal_motor is None:
+        return
+        
+    try:
+        # Get current position and set it as the target (hold position)
+        current_position = longitudinal_motor.getPosition()
+        longitudinal_motor.setTargetPosition(current_position)
+        
+        print(f"Longitudinal motor stopped, holding at: {current_position} counts")
+        
+    except PhidgetException as e:
+        print(f"Error stopping longitudinal motor: {e}")
+
+def on_key_press(event):
+    """Set key state and update motor velocity."""
+    if event.keysym not in key_states:
+        return
+    
+    if key_states.get(event.keysym, False):
+        return  # Key already held (autorepeat)
+    
+    key_states[event.keysym] = True
+
+    if event.keysym in ['Up', 'Down', 'Shift_L', 'Shift_R']:
+        update_fz_velocity()
+        
+    elif event.keysym == "Left":
+        start_longitudinal_motion(-1)  # Move left
+        
+    elif event.keysym == "Right":
+        start_longitudinal_motion(1)   # Move right
+
+def on_key_release(event):
+    """Clear key state, stop Fz motor, or stop longitudinal motor."""
+    if event.keysym not in key_states:
+        return
+    
+    key_states[event.keysym] = False
+
+    if event.keysym in ['Up', 'Down', 'Shift_L', 'Shift_R']:
+        update_fz_velocity()
+        
+    elif event.keysym in ["Left", "Right"]:
+        stop_longitudinal_motion()
+
+def write_metadata(csv_file, file_name, force_steps, comments, timestep):
+    """Write metadata to the first 9 rows of the CSV file"""
+    writer = csv.writer(csv_file)
+    
+    # Write metadata rows
+    writer.writerow(["File created on:", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    writer.writerow(["File name:", file_name])
+    writer.writerow(["Force steps:", force_steps])
+    writer.writerow(["Comments:", comments])
+    writer.writerow(["Timestep (s):", timestep])
+    writer.writerow([])  # Empty row
+    writer.writerow([])  # Empty row
+    writer.writerow([])  # Empty row
+    # Row 9 will be the header
+
+def log_data_loop(encoders, fz_controller, longitudinal_controller, weight_sensor, strain_sensor, damper_force_sensor, csv_path, file_name, force_steps, comments, timestep):
+    with open(csv_path, mode='w', newline='', encoding='utf-8') as csv_file:
+        # Write metadata to first 9 rows
+        write_metadata(csv_file, file_name, force_steps, comments, timestep)
+        
+        writer = csv.writer(csv_file)
+        header = ["timestamp"] + [f"{enc['name']}_mm" for enc in encoders] + ["Fz_N", "Longitudinal_F_N", "Damper_Force_N"]
+        writer.writerow(header)  # This is row 9 (10th row in Excel)
+        
+        # Convert timestep to float for logging interval
+        try:
+            logging_interval = float(timestep)
+        except (ValueError, TypeError):
+            logging_interval = 1.0  # Default to 1 second if invalid
+            print(f"Invalid timestep '{timestep}', using default 1.0 second")
+        
+        while not abort_flag.is_set():
+            row = [datetime.now().isoformat()]
+            row += [get_encoder_length(enc) or "N/A" for enc in encoders]
+            
+            Fz_kg = get_weight_kg(weight_sensor)
+            Longitudinal_kg = get_strain_kg(strain_sensor)
+            Damper_Force_kg = get_damper_force_kg(damper_force_sensor)
+            
+            row.append(Fz_kg * GRAVITY if Fz_kg is not None else "N/A")
+            row.append(Longitudinal_kg * GRAVITY if Longitudinal_kg is not None else "N/A")
+            row.append(Damper_Force_kg * GRAVITY if Damper_Force_kg is not None else "N/A")
+            
+            writer.writerow(row)
+            time.sleep(logging_interval)
+
+def update_gui(encoders, length_labels, weight_sensor, weight_label, strain_sensor, strain_label, damper_force_sensor, damper_force_label, root):
+    while not abort_flag.is_set():
+        try:
+            for enc, label in zip(encoders, length_labels):
+                length = get_encoder_length(enc)
+                txt = f"{enc['name']}: {length:.3f} mm" if length is not None else f"{enc['name']}: N/A"
+                if root.winfo_exists():
+                    root.after(0, lambda txt=txt, lbl=label: lbl.config(text=txt))
+            
+            weight = get_weight_kg(weight_sensor)
+            strain = get_strain_kg(strain_sensor)
+            damper_force = get_damper_force_kg(damper_force_sensor)
+            
+            if root.winfo_exists():
+                root.after(0, lambda: weight_label.config(text=f"Weight: {weight:.2f} kg (~{weight*GRAVITY:.2f} N)" if weight is not None else "Weight: N/A"))
+                root.after(0, lambda: strain_label.config(text=f"Strain: {strain:.2f} kg (~{strain*GRAVITY:.2f} N)" if strain is not None else "Strain: N/A"))
+                root.after(0, lambda: damper_force_label.config(text=f"Damper Force: {damper_force:.2f} kg (~{damper_force*GRAVITY:.2f} N)" if damper_force is not None else "Damper Force: N/A"))
+            
+            time.sleep(0.5)
+        except Exception as e:
+            if not abort_flag.is_set():
+                print(f"GUI update error: {e}")
+                time.sleep(1)
+
+def start_gui():
+    global fz_motor, longitudinal_motor, fz_encoder, longitudinal_encoder, root
+    root = tk.Tk()
+    root.title("Phidget Motor Control")
+
+    # === CSV Configuration Section ===
+    config_frame = tk.Frame(root)
+    config_frame.grid(row=0, column=0, columnspan=3, sticky="ew", padx=5, pady=5)
+    
+    # CSV path
+    tk.Label(config_frame, text="CSV Output Path").grid(row=0, column=0, sticky="w", padx=5, pady=2)
+    csv_path_var = tk.StringVar()
+    tk.Entry(config_frame, textvariable=csv_path_var, width=40).grid(row=0, column=1, padx=5, pady=2)
+    tk.Button(config_frame, text="Browse", command=lambda: csv_path_var.set(filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV files", "*.csv")]))).grid(row=0, column=2, padx=5, pady=2)
+
+    # File name
+    tk.Label(config_frame, text="File Name").grid(row=1, column=0, sticky="w", padx=5, pady=2)
+    file_name_var = tk.StringVar(value="test_data")
+    tk.Entry(config_frame, textvariable=file_name_var, width=40).grid(row=1, column=1, columnspan=2, sticky="w", padx=5, pady=2)
+
+    # Force steps
+    tk.Label(config_frame, text="Force Steps").grid(row=2, column=0, sticky="w", padx=5, pady=2)
+    force_steps_var = tk.StringVar(value="N/A")
+    tk.Entry(config_frame, textvariable=force_steps_var, width=40).grid(row=2, column=1, columnspan=2, sticky="w", padx=5, pady=2)
+
+    # Comments
+    tk.Label(config_frame, text="Comments").grid(row=3, column=0, sticky="w", padx=5, pady=2)
+    comments_var = tk.StringVar(value="No comments")
+    tk.Entry(config_frame, textvariable=comments_var, width=40).grid(row=3, column=1, columnspan=2, sticky="w", padx=5, pady=2)
+
+    # Timestep
+    tk.Label(config_frame, text="Timestep (s)").grid(row=4, column=0, sticky="w", padx=5, pady=2)
+    timestep_var = tk.StringVar(value="1.0")
+    tk.Entry(config_frame, textvariable=timestep_var, width=40).grid(row=4, column=1, columnspan=2, sticky="w", padx=5, pady=2)
+
+    # === Sensors Display ===
+    sensors_frame = tk.Frame(root)
+    sensors_frame.grid(row=1, column=0, columnspan=3, sticky="w", padx=5, pady=5)
+    
+    weight_label = tk.Label(sensors_frame, text="Weight: N/A")
+    weight_label.grid(row=0, column=0, columnspan=3, sticky="w", padx=5, pady=2)
+    strain_label = tk.Label(sensors_frame, text="Strain: N/A")
+    strain_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=5, pady=2)
+    damper_force_label = tk.Label(sensors_frame, text="Damper Force: N/A")
+    damper_force_label.grid(row=2, column=0, columnspan=3, sticky="w", padx=5, pady=2)
+
+    # Initialize devices
+    try:
+        encoders = init_encoders()
+        fz_encoder = next((enc for enc in encoders if enc["name"] == "korgus"), None)
+        longitudinal_encoder = next((enc for enc in encoders if enc["name"] == "longitudinal_contact_patch"), None)
+        if fz_encoder is None or longitudinal_encoder is None:
+            raise Exception("Required encoders (kõrgus, longitudinal_contact_patch) not found.")
+        
+        # FZ motor stays in velocity mode, longitudinal motor uses position control
+        fz_motor = init_bldc_motor(FZ_MOTOR_SERIAL, FZ_MOTOR_CHANNEL, FZ_MOTOR_HUB_PORT)
+        longitudinal_motor = init_motor_position_controller(LONGITUDINAL_MOTOR_SERIAL, LONGITUDINAL_MOTOR_CHANNEL, LONGITUDINAL_MOTOR_HUB_PORT)
+        
+        weight_sensor = init_weight_sensor()
+        strain_sensor = init_strain_sensor()
+        damper_force_sensor = init_damper_force_sensor()
+        
+        print("All devices initialized successfully!")
+        
+    except Exception as e:
+        print(f"Initialization error: {e}")
+        messagebox.showerror("Error", f"Initialization error: {e}\nCheck device connections and addressing parameters.")
+        root.destroy()
+        return
+
+    # === Encoder Display ===
+    encoder_frame = tk.Frame(root)
+    encoder_frame.grid(row=2, column=0, columnspan=3, sticky="w", padx=5, pady=5)
+    
+    length_labels = []
+    for i, enc in enumerate(encoders):
+        label = tk.Label(encoder_frame, text=f"{enc['name']}: N/A")
+        label.grid(row=i, column=0, columnspan=3, sticky="w", padx=5, pady=1)
+        length_labels.append(label)
+
+    # === Control Buttons ===
+    control_frame = tk.Frame(root)
+    control_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=5, pady=5)
+    
+    # Tare button - now passes all sensors to tare function
+    tk.Button(control_frame, text="Tare All Sensors", command=lambda: tare_sensors(weight_sensor, strain_sensor, damper_force_sensor, encoders)).grid(row=0, column=0, padx=5, pady=5)
+
+    # Start/Stop logging
+    logging_thread = threading.Thread(target=lambda: None, daemon=True)
+    def toggle_logging():
+        nonlocal logging_thread
+        if logging_thread.is_alive():
+            abort_flag.set()
+            start_button.config(text="Start Logging")
+            print("Logging stopped.")
+        else:
+            csv_path = csv_path_var.get()
+            file_name = file_name_var.get()
+            force_steps = force_steps_var.get()
+            comments = comments_var.get()
+            timestep = timestep_var.get()
+            
+            if not csv_path:
+                messagebox.showerror("Error", "Please select a CSV path.")
+                return
+            if not file_name:
+                messagebox.showerror("Error", "Please enter a file name.")
+                return
+            
+            abort_flag.clear()
+            logging_thread = threading.Thread(
+                target=log_data_loop, 
+                args=(encoders, fz_motor, longitudinal_motor, weight_sensor, strain_sensor, damper_force_sensor, csv_path, file_name, force_steps, comments, timestep), 
+                daemon=True
+            )
+            logging_thread.start()
+            start_button.config(text="Stop Logging")
+            print(f"Logging started with timestep: {timestep}s")
+
+    start_button = tk.Button(control_frame, text="Start Logging", command=toggle_logging)
+    start_button.grid(row=0, column=1, padx=5, pady=5)
+
+    # Instructions
+    instructions = tk.Label(root, text="Controls: Up/Down = FZ Motor (Velocity), Left/Right = Longitudinal Motor (Single Position Command), Shift = High Speed")
+    instructions.grid(row=4, column=0, columnspan=3, padx=5, pady=10)
+
+    # Bind keys
+    root.bind("<KeyPress>", on_key_press)
+    root.bind("<KeyRelease>", on_key_release)
+    root.focus_set()  # Ensure keyboard focus
+
+    # GUI update thread
+    threading.Thread(target=update_gui, args=(encoders, length_labels, weight_sensor, weight_label, strain_sensor, strain_label, damper_force_sensor, damper_force_label, root), daemon=True).start()
+
+    # Cleanup
+    def on_closing():
+        abort_flag.set()
+        time.sleep(0.1)
+        
+        print("Cleaning up Phidgets...")
+        
+        # Stop motors
+        if fz_motor:
+            try:
+                fz_motor.setTargetVelocity(0.0)
+                fz_motor.close()
+            except:
+                pass
+        if longitudinal_motor:
+            try:
+                stop_longitudinal_motion()  # Ensure we hold position
+                longitudinal_motor.setEngaged(False)
+                longitudinal_motor.close()
+            except:
+                pass
+        
+        for enc in encoders:
+            try:
+                enc["encoder"].close()
+            except:
+                pass
+        try:
+            weight_sensor.close()
+        except:
+            pass
+        try:
+            strain_sensor.close()
+        except:
+            pass
+        try:
+            damper_force_sensor.close()
+        except:
+            pass
+        
+        print("Cleanup complete. Exiting.")
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_closing)
+    root.mainloop()
+
+if __name__ == "__main__":
+    start_gui()
